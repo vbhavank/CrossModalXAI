@@ -118,6 +118,9 @@ class AttentionExtractor:
         if grid_thw is not None:
             t, h, w = grid_thw[0].tolist()
             t, h, w = int(t), int(h), int(w)
+            # Qwen2-VL merges 2×2 spatial patches into one token (merge_size=2)
+            h = h // 2
+            w = w // 2
         else:
             # Fallback: assume square spatial grid
             t = 1
