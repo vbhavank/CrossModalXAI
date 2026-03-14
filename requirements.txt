@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""
+CMGE — Dataset Evaluation Script
+=================================
+Evaluate CMGE on a dataset with ground-truth annotations.
+
+Supports:
+  - Charades-STA (temporal grounding)
+  - Vid-STG (spatiotemporal grounding)
+  - VideoHallucer (hallucination detection)
+
+Usage:
+    # Evaluate on Charades-STA
+    python evaluate_dataset.py \
+        --dataset charades_sta \
+        --data-root /path/to/charades \
+        --annotations /path/to/charades_sta_test.txt \
+        --num-samples 100
+
+    # Evaluate on custom annotations (JSON format)
+    python evaluate_dataset.py \
+        --dataset custom \
+        --annotations /path/to/annotations.json \
+        --num-samples 50
+"""
+
+import argparse
+import json
+import os
+import sys
+import numpy as np
+from tqdm import tqdm
+from typing import Dict, List, Tuple
+
+from cmge import CMGEConfig, CMGEPipeline
+from cmge.metrics import (
+    compute_grounding_statistics,
+    compute_temporal_metrics,
+    compute_spatial_metrics,
+    aggregate_metrics_over_dataset,
+    GroundingMetrics,
+)
+from cmge.visualization import visualize_metrics_report
+
+
+# ─────────────────────────────────────────────────
+# Dataset Loaders
+# ─────────────────────────────────────────────────
+
+def load_charades_sta(annotations_path: str, data_root: str) -> List[Dict]:
+    """
+    Load Charades-STA annotations.
+    Format per line: <video_id> <start_time> <end_time>##<sentence>
+    """
+    samples = []
+    with open(annotations_path, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split("##")
+            if len(parts) != 2:
+                continue
+            meta, sentence = parts
+            tokens = meta.strip().split()
+            if len(tokens) < 3:
+                continue
+            vid = tokens[0]
+            start_time = float(tokens[1])
+            end_time = float(tokens[2])
+
+            video_path = os.path.join(data_root, f"{vid}.mp4")
+            if not os.path.exists(video_path):
+                continue
+
+            samples.append({
+                "video_path": video_path,
+                "video_id": vid,
+                "query": sentence.strip(),
+                "gt_temporal": (start_time, end_time),  # in seconds
+                "gt_bbox": None,  # Charades-STA has no spatial GT
+            })
+
+    return samples
+
+
+def load_custom_annotations(annotations_path: str) -> List[Dict]:
+    """
+    Load custom annotations in JSON format.
+
+    Expected format:
+    [
+        {
+            "video_path": "/path/to/video.mp4",
+            "query": "Describe what happens",
+            "gt_temporal": [2.5, 8.0],         // optional, seconds
+            "gt_bbox": [0.1, 0.2, 0.5, 0.6],  // optional, normalized [x1,y1,x2,y2]
+            "gt_bbox_frame": 5,                 // which frame the bbox refers to
+            "hallucination_labels": {            // optional
+                "the man": 0,
+                "flying car": 1
+            }
+        },
+        ...
+    ]
+    """
+    with open(annotations_path, "r") as f:
+        data = json.load(f)
+    return data
+
+
+# ─────────────────────────────────────────────────
+# Evaluation Loop
+# ─────────────────────────────────────────────────
+
+def evaluate_on_dataset(
+    pipeline: CMGEPipeline,
+    samples: List[Dict],
+    output_dir: str,
+    num_samples: int = None,
+) -> Dict:
+    """
+    Run CMGE on each sample and aggregate evaluation metrics.
+    """
+    if num_samples:
+        samples = samples[:num_samples]
+
+    all_metrics = []
+    temporal_ious = []
+    temporal_recalls = []
+    spatial_ious = []
+    spatial_pointings = []
+    spatial_recalls = []
+    all_confidences = []
+    all_halluc_labels = []
+    all_halluc_scores = []
+
+    for idx, sample in enumerate(tqdm(samples, desc="Evaluating")):
+        try:
+            # Generate explanation
+            explanation = pipeline.explain(
+                video_path=sample["video_path"],
+                query=sample["query"],
+            )
+
+            # Basic metrics
+            metrics = compute_grounding_statistics(explanation)
+            all_metrics.append(metrics)
+
+            # Temporal evaluation (if GT available)
+            if sample.get("gt_temporal") is not None:
+                gt_start_sec, gt_end_sec = sample["gt_temporal"]
+
+                # Convert seconds to frame indices
+                import cv2
+                cap = cv2.VideoCapture(sample["video_path"])
+                fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                cap.release()
+
+                num_sampled = len(explanation.grounding_maps[0].temporal_profile) if explanation.grounding_maps else 1
+                scale = num_sampled / max(total_frames, 1)
+
+                gt_start_frame = int(gt_start_sec * fps * scale)
+                gt_end_frame = int(gt_end_sec * fps * scale)
+                gt_start_frame = max(0, min(gt_start_frame, num_sampled - 1))
+                gt_end_frame = max(0, min(gt_end_frame, num_sampled - 1))
+
+                # Evaluate each phrase's temporal grounding
+                for gmap in explanation.grounding_maps:
+                    t_metrics = compute_temporal_metrics(
+                        gmap, (gt_start_frame, gt_end_frame)
+                    )
+                    temporal_ious.append(t_metrics["temporal_iou"])
+                    temporal_recalls.append(t_metrics["temporal_attention_recall"])
+
+            # Spatial evaluation (if GT available)
+            if sample.get("gt_bbox") is not None:
+                gt_bbox = tuple(sample["gt_bbox"])
+                gt_frame = sample.get("gt_bbox_frame", 0)
+
+                import cv2
+                cap = cv2.VideoCapture(sample["video_path"])
+                fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                cap.release()
+
+                for gmap in explanation.grounding_maps:
+                    if gmap.phrase.phrase_type.value == "entity":
+                        s_metrics = compute_spatial_metrics(
+                            gmap, gt_bbox, gt_frame, fh, fw
+                        )
+                        spatial_ious.append(s_metrics["spatial_iou"])
+                        spatial_pointings.append(s_metrics["pointing_accuracy"])
+                        spatial_recalls.append(s_metrics["weighted_spatial_recall"])
+
+            # Hallucination labels (if available)
+            if sample.get("hallucination_labels"):
+                for gmap in explanation.grounding_maps:
+                    label = sample["hallucination_labels"].get(gmap.phrase.text)
+                    if label is not None:
+                        all_halluc_labels.append(label)
+                        all_halluc_scores.append(gmap.confidence)
+                        all_confidences.append(gmap.confidence)
+
+            # Save individual visualization for first 10 samples
+            if idx < 10:
+                sample_dir = os.path.join(output_dir, f"sample_{idx:04d}")
+                pipeline.visualize(explanation, sample_dir)
+
+        except Exception as e:
+            print(f"  Error on sample {idx}: {e}")
+            continue
+
+    # ── Aggregate results ──
+    results = aggregate_metrics_over_dataset(all_metrics)
+
+    # Temporal metrics
+    if temporal_ious:
+        results["temporal_iou_mean"] = float(np.mean(temporal_ious))
+        results["temporal_iou_median"] = float(np.median(temporal_ious))
+        # Recall@IoU thresholds
+        for thresh in [0.3, 0.5, 0.7]:
+            recall = float(np.mean([1 if t >= thresh else 0 for t in temporal_ious]))
+            results[f"temporal_recall@{thresh}"] = recall
+        results["temporal_attn_recall_mean"] = float(np.mean(temporal_recalls))
+
+    # Spatial metrics
+    if spatial_ious:
+        results["spatial_iou_mean"] = float(np.mean(spatial_ious))
+        results["pointing_accuracy"] = float(np.mean(spatial_pointings))
+        results["weighted_spatial_recall"] = float(np.mean(spatial_recalls))
+
+    # Hallucination detection
+    if all_halluc_labels and len(set(all_halluc_labels)) > 1:
+        from cmge.metrics import compute_hallucination_auroc
+        auroc = compute_hallucination_auroc(all_halluc_scores, all_halluc_labels)
+        results["hallucination_auroc"] = auroc
+        print(f"  Hallucination AUROC: {auroc:.4f}")
+
+    return results
+
+
+# ─────────────────────────────────────────────────
+# Main
+# ─────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="CMGE Dataset Evaluation")
+    parser.add_argument("--dataset", type=str, required=True,
+                        choices=["charades_sta", "custom"],
+                        help="Dataset type")
+    parser.add_argument("--data-root", type=str, default=".",
+                        help="Root directory for video files")
+    parser.add_argument("--annotations", type=str, required=True,
+                        help="Path to annotation file")
+    parser.add_argument("--model", type=str, default="Qwen/Qwen2-VL-2B-Instruct")
+    parser.add_argument("--aggregation", type=str, default="gradient",
+                        choices=["uniform", "gradient", "rollout"])
+    parser.add_argument("--num-samples", type=int, default=None,
+                        help="Max samples to evaluate (None = all)")
+    parser.add_argument("--output-dir", type=str, default="./cmge_eval_results")
+    parser.add_argument("--max-frames", type=int, default=16)
+    parser.add_argument("--dtype", type=str, default="bfloat16")
+
+    args = parser.parse_args()
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    # Load dataset
+    print(f"Loading dataset: {args.dataset}")
+    if args.dataset == "charades_sta":
+        samples = load_charades_sta(args.annotations, args.data_root)
+    else:
+        samples = load_custom_annotations(args.annotations)
+    print(f"  Loaded {len(samples)} samples")
+
+    # Init pipeline
+    config = CMGEConfig(
+        model_name=args.model,
+        aggregation_method=args.aggregation,
+        max_frames=args.max_frames,
+        torch_dtype=args.dtype,
+    )
+    pipeline = CMGEPipeline(config)
+    pipeline.load()
+
+    # Evaluate
+    results = evaluate_on_dataset(
+        pipeline, samples, args.output_dir, args.num_samples
+    )
+
+    # Print and save results
+    print("\n" + "=" * 60)
+    print("  DATASET EVALUATION RESULTS")
+    print("=" * 60)
+    for key, val in sorted(results.items()):
+        if isinstance(val, float):
+            print(f"  {key:45s}: {val:.4f}")
+        else:
+            print(f"  {key:45s}: {val}")
+
+    # Save
+    results_path = os.path.join(args.output_dir, "dataset_results.json")
+    with open(results_path, "w") as f:
+        json.dump(results, f, indent=2)
+    print(f"\nResults saved to: {results_path}")
+
+    visualize_metrics_report(
+        results, os.path.join(args.output_dir, "dataset_metrics_report.txt")
+    )
+
+
+if __name__ == "__main__":
+    main()
