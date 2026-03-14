@@ -1,9 +1,9 @@
 # CMGE — Cross-Modal Grounding Explanations for Video-Language Models
 
-A post-hoc explanation framework that produces **spatiotemporal grounding maps** for each
-phrase in a video-language model's response. CMGE links every noun, verb, and modifier
-in the model's output to the specific spatial regions and temporal intervals the model
-relied upon—enabling fine-grained diagnosis of grounding quality and hallucination detection.
+# A post-hoc explanation framework that produces **spatiotemporal grounding maps** for each
+# phrase in a video-language model's response. CMGE links every noun, verb, and modifier
+# in the model's output to the specific spatial regions and temporal intervals the model
+# relied upon—enabling fine-grained diagnosis of grounding quality and hallucination detection.
 
 ## Quick Start
 
